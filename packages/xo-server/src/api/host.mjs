@@ -632,7 +632,7 @@ getMdadmHealth.resolve = {
 async function callRaidPlugin(host, fnName, args) {
   const xapi = this.getXapi(host)
   try {
-    const result = await xapi.callAsync('host.call_plugin', host._xapiRef, 'mdadm.py', fnName, args)
+    const result = await xapi.callAsync('host.call_plugin', host._xapiRef, 'raid.py', fnName, args)
     return typeof result === 'string' ? JSON.parse(result) : result
   } catch (error) {
     if (
@@ -640,8 +640,8 @@ async function callRaidPlugin(host, fnName, args) {
       error.code === 'UNKNOWN_XENAPI_PLUGIN_FUNCTION'
     ) {
       throw incorrectState({
-        actual: 'mdadm.py is not installed or does not expose this function',
-        expected: 'mdadm.py plugin installed on the host',
+        actual: 'raid.py is not installed or does not expose this function',
+        expected: 'raid.py from xcp-ng-xapi-plugins installed on the host',
         object: host.id,
         property: 'raid plugin',
       })
@@ -663,6 +663,14 @@ function validateRaidName(name) {
 }
 
 async function assertUnusedRaidDevices(host, devices) {
+  if (host.productBrand !== 'XCP-ng') {
+    throw incorrectState({
+      actual: host.productBrand,
+      expected: 'XCP-ng',
+      object: host.id,
+      property: 'productBrand',
+    })
+  }
   const xapi = this.getXapi(host)
   const result = await xapi.call('host.call_plugin', host._xapiRef, 'lsblk.py', 'list_block_devices', {})
   const { blockdevices } = typeof result === 'string' ? JSON.parse(result) : result
