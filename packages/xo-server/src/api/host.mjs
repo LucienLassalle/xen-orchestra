@@ -629,6 +629,142 @@ getMdadmHealth.resolve = {
   host: ['id', 'host', 'view'],
 }
 
+async function callRaidPlugin(host, fnName, args) {
+  const xapi = this.getXapi(host)
+  try {
+    const result = await xapi.callAsync('host.call_plugin', host._xapiRef, 'raid.py', fnName, args)
+    return typeof result === 'string' ? JSON.parse(result) : result
+  } catch (error) {
+    if (
+      error.code === 'XENAPI_MISSING_PLUGIN' ||
+      error.code === 'UNKNOWN_XENAPI_PLUGIN_FUNCTION'
+    ) {
+      throw incorrectState({
+        actual: 'raid.py is not installed or does not expose this function',
+        expected: 'raid.py plugin installed on the host',
+        object: host.id,
+        property: 'raid plugin',
+      })
+    }
+    throw error
+  }
+}
+
+function validateRaidDevice(device) {
+  if (!/^\/dev\/(?:sd[a-z]+|nvme\d+n\d+|vd[a-z]+|xvd[a-z]+)$/.test(device)) {
+    throw invalidParameters(`device must be a whole /dev disk device: ${device}`)
+  }
+}
+
+function validateRaidName(name) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(name)) {
+    throw invalidParameters(`invalid short RAID name: ${name}`)
+  }
+}
+
+export async function createRaid({ host, name, level, devices }) {
+  validateRaidName(name)
+  if (![0, 1, 5, 6, 10].includes(level)) {
+    throw invalidParameters(`unsupported RAID level: ${level}`)
+  }
+  if (!Array.isArray(devices) || devices.length < 2) {
+    throw invalidParameters('at least 2 disk devices are required')
+  }
+  if (new Set(devices).size !== devices.length) {
+    throw invalidParameters('disk devices must be unique')
+  }
+  devices.forEach(validateRaidDevice)
+
+  if (level === 5 && devices.length < 3) {
+    throw invalidParameters('RAID 5 requires at least 3 disks')
+  }
+  if (level === 6 && devices.length < 4) {
+    throw invalidParameters('RAID 6 requires at least 4 disks')
+  }
+  if (level === 10 && devices.length < 4) {
+    throw invalidParameters('RAID 10 requires at least 4 disks')
+  }
+
+  return callRaidPlugin.call(this, host, 'create_raid', {
+    name,
+    level: String(level),
+    devices: devices.join(','),
+  })
+}
+
+createRaid.description = 'create an mdadm RAID array from whole disk devices'
+createRaid.permission = 'admin'
+createRaid.params = {
+  id: { type: 'string' },
+  name: { type: 'string' },
+  level: { enum: [0, 1, 5, 6, 10] },
+  devices: { type: 'array', items: { type: 'string' } },
+}
+createRaid.resolve = {
+  host: ['id', 'host', 'administrate'],
+}
+
+export async function addRaidDisk({ host, raid, device }) {
+  validateRaidDevice(device)
+  if (!/^\/dev\/md\/[a-zA-Z0-9_.-]{1,64}$/.test(raid)) {
+    throw invalidParameters(`invalid RAID device: ${raid}`)
+  }
+  return callRaidPlugin.call(this, host, 'add_disk', { raid, device })
+}
+
+addRaidDisk.description = 'add a disk to an mdadm RAID array'
+addRaidDisk.permission = 'admin'
+addRaidDisk.params = {
+  id: { type: 'string' },
+  raid: { type: 'string' },
+  device: { type: 'string' },
+}
+addRaidDisk.resolve = {
+  host: ['id', 'host', 'administrate'],
+}
+
+export async function replaceRaidDisk({ host, raid, oldDevice, newDevice }) {
+  validateRaidDevice(newDevice)
+  validateRaidDevice(oldDevice)
+  if (!/^\/dev\/md\/[a-zA-Z0-9_.-]{1,64}$/.test(raid)) {
+    throw invalidParameters(`invalid RAID device: ${raid}`)
+  }
+  return callRaidPlugin.call(this, host, 'replace_disk', {
+    raid,
+    old_device: oldDevice,
+    new_device: newDevice,
+  })
+}
+
+replaceRaidDisk.description = 'replace a disk in an mdadm RAID array'
+replaceRaidDisk.permission = 'admin'
+replaceRaidDisk.params = {
+  id: { type: 'string' },
+  raid: { type: 'string' },
+  oldDevice: { type: 'string' },
+  newDevice: { type: 'string' },
+}
+replaceRaidDisk.resolve = {
+  host: ['id', 'host', 'administrate'],
+}
+
+export async function stopRaid({ host, raid }) {
+  if (!/^\/dev\/md\/[a-zA-Z0-9_.-]{1,64}$/.test(raid)) {
+    throw invalidParameters(`invalid RAID device: ${raid}`)
+  }
+  return callRaidPlugin.call(this, host, 'stop_raid', { raid })
+}
+
+stopRaid.description = 'stop an mdadm RAID array'
+stopRaid.permission = 'admin'
+stopRaid.params = {
+  id: { type: 'string' },
+  raid: { type: 'string' },
+}
+stopRaid.resolve = {
+  host: ['id', 'host', 'administrate'],
+}
+
 export async function getBlockdevices({ host }) {
   const xapi = this.getXapi(host)
   if (host.productBrand !== 'XCP-ng') {

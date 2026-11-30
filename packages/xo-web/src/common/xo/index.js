@@ -2661,6 +2661,17 @@ export const importDisks = (disks, sr) =>
 
 export const getBlockdevices = host => _call('host.getBlockdevices', { id: resolveId(host) })
 
+export const createRaid = (host, name, level, devices) =>
+  _call('host.createRaid', { id: resolveId(host), name, level, devices })
+
+export const addRaidDisk = (host, raid, device) =>
+  _call('host.addRaidDisk', { id: resolveId(host), raid, device })
+
+export const replaceRaidDisk = (host, raid, oldDevice, newDevice) =>
+  _call('host.replaceRaidDisk', { id: resolveId(host), raid, oldDevice, newDevice })
+
+export const stopRaid = (host, raid) => _call('host.stopRaid', { id: resolveId(host), raid })
+
 import ExportVmModalBody from './export-vm-modal' // eslint-disable-line import/first
 export const exportVm = async vm => {
   const { compression, format } = await confirm({
