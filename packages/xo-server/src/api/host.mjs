@@ -632,7 +632,7 @@ getMdadmHealth.resolve = {
 async function callRaidPlugin(host, fnName, args) {
   const xapi = this.getXapi(host)
   try {
-    const result = await xapi.callAsync('host.call_plugin', host._xapiRef, 'raid.py', fnName, args)
+    const result = await xapi.callAsync('host.call_plugin', host._xapiRef, 'mdadm.py', fnName, args)
     return typeof result === 'string' ? JSON.parse(result) : result
   } catch (error) {
     if (
@@ -640,8 +640,8 @@ async function callRaidPlugin(host, fnName, args) {
       error.code === 'UNKNOWN_XENAPI_PLUGIN_FUNCTION'
     ) {
       throw incorrectState({
-        actual: 'raid.py is not installed or does not expose this function',
-        expected: 'raid.py plugin installed on the host',
+        actual: 'mdadm.py is not installed or does not expose this function',
+        expected: 'mdadm.py plugin installed on the host',
         object: host.id,
         property: 'raid plugin',
       })
@@ -662,6 +662,24 @@ function validateRaidName(name) {
   }
 }
 
+async function assertUnusedRaidDevices(host, devices) {
+  const xapi = this.getXapi(host)
+  const result = await xapi.call('host.call_plugin', host._xapiRef, 'lsblk.py', 'list_block_devices', {})
+  const { blockdevices } = typeof result === 'string' ? JSON.parse(result) : result
+  const byPath = new Map(
+    blockdevices.map(disk => [
+      `/dev/${disk.name}`,
+      disk.type === 'disk' && disk.mountpoint === '' && disk.ro !== '1' && (disk.children?.length ?? 0) === 0,
+    ])
+  )
+
+  for (const device of devices) {
+    if (byPath.get(device) !== true) {
+      throw invalidParameters(`disk is missing, in use, or not a whole writable disk: ${device}`)
+    }
+  }
+}
+
 export async function createRaid({ host, name, level, devices }) {
   validateRaidName(name)
   if (![0, 1, 5, 6, 10].includes(level)) {
@@ -674,6 +692,7 @@ export async function createRaid({ host, name, level, devices }) {
     throw invalidParameters('disk devices must be unique')
   }
   devices.forEach(validateRaidDevice)
+  await assertUnusedRaidDevices.call(this, host, devices)
 
   if (level === 5 && devices.length < 3) {
     throw invalidParameters('RAID 5 requires at least 3 disks')
@@ -683,6 +702,9 @@ export async function createRaid({ host, name, level, devices }) {
   }
   if (level === 10 && devices.length < 4) {
     throw invalidParameters('RAID 10 requires at least 4 disks')
+  }
+  if (level === 10 && devices.length % 2 !== 0) {
+    throw invalidParameters('RAID 10 requires an even number of disks')
   }
 
   return callRaidPlugin.call(this, host, 'create_raid', {
@@ -709,6 +731,7 @@ export async function addRaidDisk({ host, raid, device }) {
   if (!/^\/dev\/md\/[a-zA-Z0-9_.-]{1,64}$/.test(raid)) {
     throw invalidParameters(`invalid RAID device: ${raid}`)
   }
+  await assertUnusedRaidDevices.call(this, host, [device])
   return callRaidPlugin.call(this, host, 'add_disk', { raid, device })
 }
 
@@ -729,6 +752,7 @@ export async function replaceRaidDisk({ host, raid, oldDevice, newDevice }) {
   if (!/^\/dev\/md\/[a-zA-Z0-9_.-]{1,64}$/.test(raid)) {
     throw invalidParameters(`invalid RAID device: ${raid}`)
   }
+  await assertUnusedRaidDevices.call(this, host, [newDevice])
   return callRaidPlugin.call(this, host, 'replace_disk', {
     raid,
     old_device: oldDevice,

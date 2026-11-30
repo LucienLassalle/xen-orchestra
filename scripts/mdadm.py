@@ -1,5 +1,7 @@
 #!/usr/bin/env python
 
+from __future__ import print_function
+
 import json
 import re
 import subprocess
@@ -44,6 +46,8 @@ def create_raid(session, args):
     minimum = {"5": 3, "6": 4, "10": 4}
     if len(devices) < minimum.get(level, 2):
         raise ValueError("not enough disks for the selected RAID level")
+    if level == "10" and len(devices) % 2:
+        raise ValueError("RAID 10 requires an even number of disks")
     if any(not DEVICE_RE.match(device) for device in devices):
         raise ValueError("invalid disk device")
 
@@ -53,11 +57,10 @@ def create_raid(session, args):
         raid,
         "--level=" + level,
         "--raid-devices=" + str(len(devices)),
-        "--force",
         "--homehost",
         "any",
+        "--run",
     ] + devices)
-    _run(["--detail", "--scan"])
     return json.dumps({"raid": raid, "level": level, "devices": devices})
 
 
@@ -82,7 +85,7 @@ def replace_disk(session, args):
         raise ValueError("old and new disk devices must differ")
 
     _run(["--manage", raid, "--add", new_device])
-    _run(["--manage", raid, "--remove", old_device])
+    _run(["--manage", raid, "--replace", old_device, "--with", new_device])
     return json.dumps({"raid": raid, "removed": old_device, "added": new_device})
 
 
@@ -94,38 +97,13 @@ def stop_raid(session, args):
     return json.dumps({"raid": raid, "stopped": True})
 
 
-def check_raid_pool(session, args):
-    output = _run(["--detail", "--scan"])
-    pools = []
-    for line in output.splitlines():
-        fields = line.split()
-        if fields:
-            pools.append(fields[1] if len(fields) > 1 else fields[0])
-
-    raid_details = {}
-    for raid in pools:
-        if not RAID_RE.match(raid) and not re.match(r"^/dev/md\d+$", raid):
-            continue
-        detail = _run(["--detail", raid])
-        state_match = re.search(r"^\\s*State\\s*:\\s*(.+)$", detail, re.MULTILINE)
-        raid_details[raid] = {"State": state_match.group(1).strip() if state_match else "unknown"}
-
-    if len(raid_details) == 0:
-        return json.dumps({})
-    if len(raid_details) == 1:
-        raid, details = next(iter(raid_details.items()))
-        return json.dumps({"raid": details})
-    return json.dumps({"raid": raid_details})
-
-
 if __name__ == "__main__":
     if XenAPIPlugin is None:
-        print("XenAPIPlugin is required on XCP-ng", file=sys.stderr)
+        sys.stderr.write("XenAPIPlugin is required on XCP-ng\n")
         sys.exit(1)
     XenAPIPlugin.dispatch({
         "create_raid": create_raid,
         "add_disk": add_disk,
         "replace_disk": replace_disk,
         "stop_raid": stop_raid,
-        "check_raid_pool": check_raid_pool,
     })
