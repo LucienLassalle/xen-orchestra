@@ -266,7 +266,10 @@ export default class HostItem extends Component {
         })
       }
 
-      if (mdadmHealth?.raid?.State !== undefined && !['clean', 'active'].includes(mdadmHealth.raid.State)) {
+      if (
+        mdadmHealth?.healthy === false ||
+        (mdadmHealth?.raid?.State !== undefined && !['clean', 'active'].includes(mdadmHealth.raid.State))
+      ) {
         alerts.push({
           level: 'danger',
           render: (

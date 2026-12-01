@@ -17,9 +17,9 @@
       <template v-else>
         <DashboardAlarms
           class="alarms"
-          :alarms="hostAlarms"
-          :is-ready="areHostAlarmsReady"
-          :has-error="hasHostAlarmFetchError"
+          :alarms
+          :is-ready="isAlarmReady"
+          :has-error="hasAlarmError"
         />
         <HostDashboardPatches class="patches" :host />
         <HostDashboardVmsStatus class="vms-status" :host />
@@ -48,6 +48,7 @@ import HostDashboardRamProvisioning from '@/modules/host/components/dashboard/Ho
 import HostDashboardRamUsageChart from '@/modules/host/components/dashboard/HostDashboardRamUsageChart.vue'
 import HostDashboardVmsStatus from '@/modules/host/components/dashboard/HostDashboardVmsStatus.vue'
 import { useXoHostAlarmsCollection } from '@/modules/host/remote-resources/use-xo-host-alarms-collection.ts'
+import { useXoHostRaidAlerts } from '@/modules/host/composables/use-xo-host-raid-alerts.composable.ts'
 import type { FrontXoHost } from '@/modules/host/remote-resources/use-xo-host-collection.ts'
 import { useFetchStats } from '@/shared/composables/fetch-stats.composable.ts'
 import { GRANULARITY } from '@/shared/utils/rest-api-stats.ts'
@@ -66,6 +67,12 @@ const { t } = useI18n()
 const { data, isFetching, error } = useFetchStats('host', () => host.id, GRANULARITY.Hours)
 
 const { hostAlarms, areHostAlarmsReady, hasHostAlarmFetchError } = useXoHostAlarmsCollection({}, () => host.id)
+const { raidAlarms, areRaidHealthReady, hasRaidHealthError } = useXoHostRaidAlerts(() => [host])
+const alarms = computed(() =>
+  [...hostAlarms.value, ...raidAlarms.value].sort((left, right) => right.time - left.time)
+)
+const hasAlarmError = computed(() => hasHostAlarmFetchError.value || hasRaidHealthError.value)
+const isAlarmReady = computed(() => areHostAlarmsReady.value && areRaidHealthReady.value)
 
 const isHostRunning = computed(() => host.power_state === HOST_POWER_STATE.RUNNING)
 

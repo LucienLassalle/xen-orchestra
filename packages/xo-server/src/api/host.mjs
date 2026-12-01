@@ -617,7 +617,7 @@ getSmartctlInformation.resolve = {
 function _getMdadmHealth({ host }) {
   return this.getXapi(host).host_getMdadmHealth(host._xapiRef)
 }
-export const getMdadmHealth = debounceWithKey(_getMdadmHealth, 6e5, ({ host }) => host.id)
+export const getMdadmHealth = debounceWithKey(_getMdadmHealth, 3e4, ({ host }) => host.id)
 
 getMdadmHealth.description = 'retrieve the mdadm RAID health information'
 

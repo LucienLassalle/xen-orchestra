@@ -3,7 +3,7 @@
     <div class="dashboard" :class="{ mobile: uiStore.isSmall }">
       <div class="row first-row">
         <PoolDashboardStatus class="status" :pool-dashboard :has-error />
-        <DashboardAlarms class="alarms" :alarms :is-ready :has-error="hasAlarmFetchError" />
+        <DashboardAlarms class="alarms" :alarms :is-ready :has-error="hasAlarmError" />
         <PoolDashboardHostsPatches class="patches" :pool-dashboard :has-error />
       </div>
 
@@ -30,6 +30,7 @@
 import DashboardAlarms from '@/modules/alarm/components/DashboardAlarms.vue'
 import { useXoAlarmCollection } from '@/modules/alarm/remote-resources/use-xo-alarm-collection.ts'
 import { useXoHostCollection } from '@/modules/host/remote-resources/use-xo-host-collection.ts'
+import { useXoHostRaidAlerts } from '@/modules/host/composables/use-xo-host-raid-alerts.composable.ts'
 import PoolDashboardCpuChart from '@/modules/pool/components/dashboard/chart-usage/PoolDashboardCpuChart.vue'
 import PoolDashboardNetworkChart from '@/modules/pool/components/dashboard/chart-usage/PoolDashboardNetworkChart.vue'
 import PoolDashboardRamChart from '@/modules/pool/components/dashboard/chart-usage/PoolDashboardRamChart.vue'
@@ -47,7 +48,8 @@ import { useXoVmControllerCollection } from '@/modules/vm/remote-resources/use-x
 import { useFetchStats } from '@/shared/composables/fetch-stats.composable.ts'
 import { GRANULARITY } from '@/shared/utils/rest-api-stats.ts'
 import { useUiStore } from '@core/stores/ui.store.ts'
-import { logicAnd } from '@vueuse/math'
+import { logicAnd, logicOr } from '@vueuse/math'
+import { computed } from 'vue'
 
 const { pool } = defineProps<{ pool: FrontXoPool }>()
 
@@ -56,14 +58,28 @@ const { data, isFetching, error } = useFetchStats('pool', () => pool.id, GRANULA
 const { poolDashboard, hasError } = useXoPoolDashboard({}, () => pool.id)
 
 const { useGetAlarmsByIds, areAlarmsReady, hasAlarmFetchError } = useXoAlarmCollection()
-const { areHostsReady } = useXoHostCollection()
+const { hostsByPool, areHostsReady } = useXoHostCollection()
+const { raidAlarms, areRaidHealthReady, hasRaidHealthError } = useXoHostRaidAlerts(
+  () => hostsByPool.value.get(pool.id) ?? []
+)
 const { areVmsReady } = useXoVmCollection()
 const { areVmControllersReady } = useXoVmControllerCollection()
 const { areSrsReady } = useXoSrCollection()
 
-const isReady = logicAnd(areAlarmsReady, areHostsReady, areVmsReady, areVmControllersReady, areSrsReady)
+const isReady = logicAnd(
+  areAlarmsReady,
+  areRaidHealthReady,
+  areHostsReady,
+  areVmsReady,
+  areVmControllersReady,
+  areSrsReady
+)
 
-const alarms = useGetAlarmsByIds(() => poolDashboard.value?.alarms ?? [])
+const poolAlarms = useGetAlarmsByIds(() => poolDashboard.value?.alarms ?? [])
+const alarms = computed(() =>
+  [...poolAlarms.value, ...raidAlarms.value].sort((left, right) => right.time - left.time)
+)
+const hasAlarmError = logicOr(hasAlarmFetchError, hasRaidHealthError)
 
 const uiStore = useUiStore()
 </script>

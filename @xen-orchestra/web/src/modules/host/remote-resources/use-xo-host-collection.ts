@@ -13,6 +13,7 @@ export type FrontXoHost = Pick<XoHost, (typeof hostFields)[number]>
 
 const hostFields = [
   'id',
+  'uuid',
   'name_label',
   'name_description',
   'power_state',
@@ -38,6 +39,7 @@ const hostFields = [
   'agentStartTime',
   'PGPUs',
   'type',
+  'productBrand',
 ] as const satisfies readonly (keyof XoHost)[]
 
 export const useXoHostCollection = defineRemoteResource({

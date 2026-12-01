@@ -10,6 +10,7 @@
       <!-- host licensing -->
       <HostSoftwareCard :host />
       <HostHardwareSpecificationsCard :host />
+      <HostRaidHealthCard :host />
       <!-- host hardware health -->
     </template>
   </VtsSidePanel>
@@ -20,6 +21,7 @@ import HostMainActions from '@/modules/host/components/actions/HostMainActions.v
 import HostHardwareSpecificationsCard from '@/modules/host/components/list/panel/card/HostHardwareSpecificationsCard.vue'
 import HostInfoCard from '@/modules/host/components/list/panel/card/HostInfoCard.vue'
 import HostNetworkCard from '@/modules/host/components/list/panel/card/HostNetworkCard.vue'
+import HostRaidHealthCard from '@/modules/host/components/list/panel/card/HostRaidHealthCard.vue'
 import HostSoftwareCard from '@/modules/host/components/list/panel/card/HostSoftwareCard.vue'
 import HostSrsCard from '@/modules/host/components/list/panel/card/HostSrsCard.vue'
 import type { FrontXoHost } from '@/modules/host/remote-resources/use-xo-host-collection.ts'

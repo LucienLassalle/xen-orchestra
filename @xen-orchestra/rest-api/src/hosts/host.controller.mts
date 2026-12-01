@@ -79,6 +79,70 @@ import { partialTasks, taskIds, taskLocation } from '../open-api/oa-examples/tas
 import type { SupportedActions } from '@xen-orchestra/acl'
 import type { XoSrHbaExport, XoSrIscsiIqnsExport, XoSrIscsiLunsExport, XoSrNfsExport } from './host.type.mjs'
 
+const RAID_DEVICE_RE = /^\/dev\/(?:sd[a-z]+|nvme\d+n\d+|vd[a-z]+|xvd[a-z]+)$/
+const RAID_ARRAY_RE = /^\/dev\/md(?:\/[a-zA-Z0-9_.-]{1,64}|[0-9]+)$/
+const RAID_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/
+const RAID_LEVEL_MINIMUMS: Record<number, number> = { 0: 2, 1: 2, 5: 3, 6: 4, 10: 4 }
+
+function assertXcpNgHost(host: XoHost) {
+  if (host.productBrand !== 'XCP-ng') {
+    throw incorrectState({
+      actual: host.productBrand,
+      expected: 'XCP-ng',
+      object: host.id,
+      property: 'productBrand',
+    })
+  }
+}
+
+function assertRaidRequestBody<T extends object>(body: T | null | undefined): asserts body is T {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw invalidParameters('request body must be an object')
+  }
+}
+
+async function callRaidPlugin(host: XoHost, method: string, args: Record<string, string>) {
+  const result = await host.$xapi.callAsync('host.call_plugin', host.$ref, 'raid.py', method, args)
+  return typeof result === 'string' ? JSON.parse(result) : result
+}
+
+async function getAvailableRaidDisks(host: XoHost) {
+  assertXcpNgHost(host)
+  const result = await host.$xapi.callAsync('host.call_plugin', host.$ref, 'lsblk.py', 'list_block_devices', {})
+  const { blockdevices } = typeof result === 'string' ? JSON.parse(result) : result
+  if (!Array.isArray(blockdevices)) {
+    throw incorrectState({
+      actual: 'invalid lsblk plugin response',
+      expected: 'blockdevices array',
+      object: host.id,
+      property: 'blockdevices',
+    })
+  }
+
+  return blockdevices
+    .filter(
+      disk =>
+        disk.type === 'disk' &&
+        disk.mountpoint === '' &&
+        disk.ro !== '1' &&
+        (!Array.isArray(disk.children) || disk.children.length === 0)
+    )
+    .map(disk => ({
+      device: `/dev/${disk.name}`,
+      size: String(disk.size ?? ''),
+      model: String(disk.model ?? ''),
+    }))
+}
+
+async function assertAvailableRaidDisks(host: XoHost, devices: string[]) {
+  const availableDevices = new Set((await getAvailableRaidDisks(host)).map(disk => disk.device))
+  for (const device of devices) {
+    if (!availableDevices.has(device)) {
+      throw invalidParameters(`disk is missing, in use, or not a whole writable disk: ${device}`)
+    }
+  }
+}
+
 @Route('hosts')
 @Security('*')
 @Response(badRequestResp.status, badRequestResp.description)
@@ -282,6 +346,187 @@ export class HostController extends XapiXoController<XoHost> {
     const enabled = Boolean(await xapiHost.$xapi.isHyperThreadingEnabled(hostId))
 
     return { enabled }
+  }
+
+  /**
+   * Retrieve software RAID arrays and their member health from the host XAPI plugin.
+   * Required privilege: host/read.
+   */
+  @Extension('x-mcp-exposure', 'allow')
+  @Get('{id}/mdadm')
+  @Middlewares(acl({ resource: 'host', action: 'read', objectId: 'params.id' }))
+  @Response(forbiddenOperationResp.status, forbiddenOperationResp.description)
+  @Response(notFoundResp.status, notFoundResp.description)
+  @Response(internalServerErrorResp.status, internalServerErrorResp.description)
+  async getMdadmHealth(@Path() id: string) {
+    const host = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(host)
+    return host.$xapi.host_getMdadmHealth(host.$ref)
+  }
+
+  /**
+   * List unused whole disks that can be used by software RAID operations.
+   * Required privilege: host/read.
+   */
+  @Extension('x-mcp-exposure', 'allow')
+  @Get('{id}/raid-disks')
+  @Middlewares(acl({ resource: 'host', action: 'read', objectId: 'params.id' }))
+  @Response(forbiddenOperationResp.status, forbiddenOperationResp.description)
+  @Response(notFoundResp.status, notFoundResp.description)
+  @Response(internalServerErrorResp.status, internalServerErrorResp.description)
+  async getRaidDisks(@Path() id: string): Promise<Array<{ device: string; size: string; model: string }>> {
+    const host = this.getXapiObject(id as XoHost['id'])
+    return getAvailableRaidDisks(host)
+  }
+
+  /**
+   * Create an mdadm software RAID array.
+   * Required privilege: host/administrate.
+   */
+  @Extension('x-mcp-exposure', 'confirm')
+  @Post('{id}/actions/raid-create')
+  @Middlewares([json(), acl({ resource: 'host', action: 'administrate', objectId: 'params.id' })])
+  @Response(forbiddenOperationResp.status, forbiddenOperationResp.description)
+  @Response(notFoundResp.status, notFoundResp.description)
+  @Response(invalidParametersResp.status, invalidParametersResp.description)
+  @Response(incorrectStateResp.status, incorrectStateResp.description)
+  @Response(internalServerErrorResp.status, internalServerErrorResp.description)
+  async createRaid(
+    @Path() id: string,
+    @Body() body: { name: string; level: number; devices: string[] }
+  ) {
+    assertRaidRequestBody(body)
+    const { name, level, devices } = body
+    const host = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(host)
+
+    if (typeof name !== 'string' || !RAID_NAME_RE.test(name)) {
+      throw invalidParameters('invalid RAID name')
+    }
+    if (!Number.isInteger(level)) {
+      throw invalidParameters('unsupported RAID level')
+    }
+    const minimum = RAID_LEVEL_MINIMUMS[level]
+    if (minimum === undefined) {
+      throw invalidParameters('unsupported RAID level')
+    }
+    if (!Array.isArray(devices) || devices.length < minimum || (level === 10 && devices.length % 2 !== 0)) {
+      const countRequirement = level === 10 ? ' and an even count' : ''
+      throw invalidParameters(`RAID ${level} requires at least ${minimum} disks${countRequirement}`)
+    }
+    if (new Set(devices).size !== devices.length || devices.some(device => !RAID_DEVICE_RE.test(device))) {
+      throw invalidParameters('disk devices must be unique whole-disk paths')
+    }
+    await assertAvailableRaidDisks(host, devices)
+
+    return callRaidPlugin(host, 'create_raid', { name, level: String(level), devices: devices.join(',') })
+  }
+
+  /**
+   * Add an unused disk to an mdadm software RAID array.
+   * Required privilege: host/administrate.
+   */
+  @Extension('x-mcp-exposure', 'confirm')
+  @Post('{id}/actions/raid-add-member')
+  @Middlewares([json(), acl({ resource: 'host', action: 'administrate', objectId: 'params.id' })])
+  @Response(forbiddenOperationResp.status, forbiddenOperationResp.description)
+  @Response(notFoundResp.status, notFoundResp.description)
+  @Response(invalidParametersResp.status, invalidParametersResp.description)
+  @Response(incorrectStateResp.status, incorrectStateResp.description)
+  @Response(internalServerErrorResp.status, internalServerErrorResp.description)
+  async addRaidMember(@Path() id: string, @Body() body: { raid: string; device: string }) {
+    assertRaidRequestBody(body)
+    const { raid, device } = body
+    const host = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(host)
+    if (!RAID_ARRAY_RE.test(raid) || !RAID_DEVICE_RE.test(device)) {
+      throw invalidParameters('invalid RAID or disk device')
+    }
+    await assertAvailableRaidDisks(host, [device])
+    return callRaidPlugin(host, 'add_disk', { raid, device })
+  }
+
+  /**
+   * Replace a member of an mdadm software RAID array with an unused disk.
+   * Required privilege: host/administrate.
+   */
+  @Extension('x-mcp-exposure', 'confirm')
+  @Post('{id}/actions/raid-replace-member')
+  @Middlewares([json(), acl({ resource: 'host', action: 'administrate', objectId: 'params.id' })])
+  @Response(forbiddenOperationResp.status, forbiddenOperationResp.description)
+  @Response(notFoundResp.status, notFoundResp.description)
+  @Response(invalidParametersResp.status, invalidParametersResp.description)
+  @Response(incorrectStateResp.status, incorrectStateResp.description)
+  @Response(internalServerErrorResp.status, internalServerErrorResp.description)
+  async replaceRaidMember(
+    @Path() id: string,
+    @Body() body: { raid: string; oldDevice: string; newDevice: string }
+  ) {
+    assertRaidRequestBody(body)
+    const { raid, oldDevice, newDevice } = body
+    const host = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(host)
+    if (!RAID_ARRAY_RE.test(raid) || !RAID_DEVICE_RE.test(oldDevice) || !RAID_DEVICE_RE.test(newDevice)) {
+      throw invalidParameters('invalid RAID or disk device')
+    }
+    if (oldDevice === newDevice) {
+      throw invalidParameters('replacement disks must differ')
+    }
+    await assertAvailableRaidDisks(host, [newDevice])
+    return callRaidPlugin(host, 'replace_disk', { raid, old_device: oldDevice, new_device: newDevice })
+  }
+
+  /**
+   * Stop an mdadm software RAID array.
+   * Required privilege: host/administrate.
+   */
+  @Extension('x-mcp-exposure', 'confirm')
+  @Post('{id}/actions/raid-stop')
+  @Middlewares([json(), acl({ resource: 'host', action: 'administrate', objectId: 'params.id' })])
+  @Response(forbiddenOperationResp.status, forbiddenOperationResp.description)
+  @Response(notFoundResp.status, notFoundResp.description)
+  @Response(invalidParametersResp.status, invalidParametersResp.description)
+  @Response(incorrectStateResp.status, incorrectStateResp.description)
+  @Response(internalServerErrorResp.status, internalServerErrorResp.description)
+  async stopRaid(@Path() id: string, @Body() body: { raid: string }) {
+    assertRaidRequestBody(body)
+    const { raid } = body
+    const host = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(host)
+    if (!RAID_ARRAY_RE.test(raid)) {
+      throw invalidParameters('invalid RAID device')
+    }
+    return callRaidPlugin(host, 'stop_raid', { raid })
+  }
+
+  /**
+   * Remove a failed or spare software RAID member from an array.
+   * Required privilege: host/administrate.
+   */
+  @Extension('x-mcp-exposure', 'confirm')
+  @Post('{id}/actions/raid-remove-member')
+  @Middlewares([json(), acl({ resource: 'host', action: 'administrate', objectId: 'params.id' })])
+  @Response(forbiddenOperationResp.status, forbiddenOperationResp.description)
+  @Response(notFoundResp.status, notFoundResp.description)
+  @Response(invalidParametersResp.status, invalidParametersResp.description)
+  @Response(incorrectStateResp.status, incorrectStateResp.description)
+  @Response(internalServerErrorResp.status, internalServerErrorResp.description)
+  async removeRaidMember(
+    @Path() id: string,
+    @Body() body: { raid: string; device: string }
+  ): Promise<{ raid: string; removed: string }> {
+    assertRaidRequestBody(body)
+    const { raid, device } = body
+    const host = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(host)
+    if (!RAID_ARRAY_RE.test(raid)) {
+      throw invalidParameters('invalid RAID device')
+    }
+    if (!RAID_DEVICE_RE.test(device)) {
+      throw invalidParameters('device must be a whole disk device')
+    }
+
+    return callRaidPlugin(host, 'remove_disk', { raid, device })
   }
 
   /**

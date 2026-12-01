@@ -5,7 +5,7 @@
       <SiteDashboardHostsStatus class="hosts-status" />
       <SiteDashboardVmsStatus class="vms-status" />
       <SiteDashboardResourcesOverview class="resources-overview" />
-      <DashboardAlarms class="alarms" :alarms :is-ready :has-error="hasAlarmFetchError" />
+      <DashboardAlarms class="alarms" :alarms :is-ready :has-error="hasAlarmError" />
       <SiteDashboardPatches class="patches" />
       <SiteDashboardBackupJobsStatus class="backup-jobs-status" />
       <SiteDashboardBackupIssues class="backup-issues" />
@@ -21,6 +21,7 @@
 import DashboardAlarms from '@/modules/alarm/components/DashboardAlarms.vue'
 import { useXoAlarmCollection } from '@/modules/alarm/remote-resources/use-xo-alarm-collection.ts'
 import { useXoHostCollection } from '@/modules/host/remote-resources/use-xo-host-collection.ts'
+import { useXoHostRaidAlerts } from '@/modules/host/composables/use-xo-host-raid-alerts.composable.ts'
 import SiteDashboardBackupIssues from '@/modules/site/components/dashboard/SiteDashboardBackupIssues.vue'
 import SiteDashboardBackupJobsStatus from '@/modules/site/components/dashboard/SiteDashboardBackupJobsStatus.vue'
 import SiteDashboardBackupRepository from '@/modules/site/components/dashboard/SiteDashboardBackupRepository.vue'
@@ -36,17 +37,30 @@ import { useXoSrCollection } from '@/modules/storage-repository/remote-resources
 import { useXoVmCollection } from '@/modules/vm/remote-resources/use-xo-vm-collection.ts'
 import { useXoVmControllerCollection } from '@/modules/vm/remote-resources/use-xo-vm-controller-collection.ts'
 import { useUiStore } from '@core/stores/ui.store.ts'
-import { logicAnd } from '@vueuse/math'
+import { computed } from 'vue'
+import { logicAnd, logicOr } from '@vueuse/math'
 
 const uiStore = useUiStore()
 
-const { alarms, hasAlarmFetchError, areAlarmsReady } = useXoAlarmCollection()
-const { areHostsReady } = useXoHostCollection()
+const { alarms: xoAlarms, hasAlarmFetchError, areAlarmsReady } = useXoAlarmCollection()
+const { hosts, areHostsReady } = useXoHostCollection()
+const { raidAlarms, areRaidHealthReady, hasRaidHealthError } = useXoHostRaidAlerts(hosts)
 const { areVmsReady } = useXoVmCollection()
 const { areVmControllersReady } = useXoVmControllerCollection()
 const { areSrsReady } = useXoSrCollection()
 
-const isReady = logicAnd(areAlarmsReady, areHostsReady, areVmsReady, areVmControllersReady, areSrsReady)
+const alarms = computed(() =>
+  [...xoAlarms.value, ...raidAlarms.value].sort((left, right) => right.time - left.time)
+)
+const hasAlarmError = logicOr(hasAlarmFetchError, hasRaidHealthError)
+const isReady = logicAnd(
+  areAlarmsReady,
+  areRaidHealthReady,
+  areHostsReady,
+  areVmsReady,
+  areVmControllersReady,
+  areSrsReady
+)
 </script>
 
 <style lang="postcss" scoped>

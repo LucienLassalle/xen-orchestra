@@ -516,7 +516,9 @@ export default class extends Component {
         return _('noRaidInformationAvailable')
       }
 
-      return ['clean', 'active'].includes(raidState) ? _('raidHealthy') : _('raidStateWarning', { state: raidState })
+      return mdadmHealth.healthy === false || !['clean', 'active'].includes(raidState)
+        ? _('raidStateWarning', { state: raidState })
+        : _('raidHealthy')
     }
   )
 
