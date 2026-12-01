@@ -16,6 +16,8 @@
 
 > Users must be able to say: "I had this issue, happy to know it's fixed"
 
+- [MCP] Expose `PATCH /vms/{id}`, `POST /pools/{id}/actions/add_host` and `POST`/`PATCH /backup-repositories` as action tools, they were missing their MCP exposure policy
+
 ### Packages to release
 
 > When modifying a package, add it here with its release type.
