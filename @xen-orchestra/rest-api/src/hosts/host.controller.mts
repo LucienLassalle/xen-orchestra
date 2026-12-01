@@ -29,6 +29,7 @@ import type {
   XapiHostStats,
   XapiStatsGranularity,
   XcpPatches,
+  XenApiHostWrapped,
   XoAlarm,
   XoHost,
   XoMessage,
@@ -101,20 +102,20 @@ function assertRaidRequestBody<T extends object>(body: T | null | undefined): as
   }
 }
 
-async function callRaidPlugin(host: XoHost, method: string, args: Record<string, string>) {
+async function callRaidPlugin(host: XenApiHostWrapped, method: string, args: Record<string, string>) {
   const result = await host.$xapi.callAsync('host.call_plugin', host.$ref, 'raid.py', method, args)
   return typeof result === 'string' ? JSON.parse(result) : result
 }
 
-async function getAvailableRaidDisks(host: XoHost) {
-  assertXcpNgHost(host)
-  const result = await host.$xapi.callAsync('host.call_plugin', host.$ref, 'lsblk.py', 'list_block_devices', {})
+async function getAvailableRaidDisks(xoHost: XoHost, xapiHost: XenApiHostWrapped) {
+  assertXcpNgHost(xoHost)
+  const result = await xapiHost.$xapi.callAsync('host.call_plugin', xapiHost.$ref, 'lsblk.py', 'list_block_devices', {})
   const { blockdevices } = typeof result === 'string' ? JSON.parse(result) : result
   if (!Array.isArray(blockdevices)) {
     throw incorrectState({
       actual: 'invalid lsblk plugin response',
       expected: 'blockdevices array',
-      object: host.id,
+      object: xoHost.id,
       property: 'blockdevices',
     })
   }
@@ -134,8 +135,8 @@ async function getAvailableRaidDisks(host: XoHost) {
     }))
 }
 
-async function assertAvailableRaidDisks(host: XoHost, devices: string[]) {
-  const availableDevices = new Set((await getAvailableRaidDisks(host)).map(disk => disk.device))
+async function assertAvailableRaidDisks(xoHost: XoHost, xapiHost: XenApiHostWrapped, devices: string[]) {
+  const availableDevices = new Set((await getAvailableRaidDisks(xoHost, xapiHost)).map(disk => disk.device))
   for (const device of devices) {
     if (!availableDevices.has(device)) {
       throw invalidParameters(`disk is missing, in use, or not a whole writable disk: ${device}`)
@@ -359,9 +360,10 @@ export class HostController extends XapiXoController<XoHost> {
   @Response(notFoundResp.status, notFoundResp.description)
   @Response(internalServerErrorResp.status, internalServerErrorResp.description)
   async getMdadmHealth(@Path() id: string) {
-    const host = this.getXapiObject(id as XoHost['id'])
-    assertXcpNgHost(host)
-    return host.$xapi.host_getMdadmHealth(host.$ref)
+    const xoHost = this.getObject(id as XoHost['id'])
+    const xapiHost = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(xoHost)
+    return xapiHost.$xapi.callAsync('host.call_plugin', xapiHost.$ref, 'raid.py', 'check_raid_pool', {})
   }
 
   /**
@@ -375,8 +377,9 @@ export class HostController extends XapiXoController<XoHost> {
   @Response(notFoundResp.status, notFoundResp.description)
   @Response(internalServerErrorResp.status, internalServerErrorResp.description)
   async getRaidDisks(@Path() id: string): Promise<Array<{ device: string; size: string; model: string }>> {
-    const host = this.getXapiObject(id as XoHost['id'])
-    return getAvailableRaidDisks(host)
+    const xoHost = this.getObject(id as XoHost['id'])
+    const xapiHost = this.getXapiObject(id as XoHost['id'])
+    return getAvailableRaidDisks(xoHost, xapiHost)
   }
 
   /**
@@ -391,14 +394,12 @@ export class HostController extends XapiXoController<XoHost> {
   @Response(invalidParametersResp.status, invalidParametersResp.description)
   @Response(incorrectStateResp.status, incorrectStateResp.description)
   @Response(internalServerErrorResp.status, internalServerErrorResp.description)
-  async createRaid(
-    @Path() id: string,
-    @Body() body: { name: string; level: number; devices: string[] }
-  ) {
+  async createRaid(@Path() id: string, @Body() body: { name: string; level: number; devices: string[] }) {
     assertRaidRequestBody(body)
     const { name, level, devices } = body
-    const host = this.getXapiObject(id as XoHost['id'])
-    assertXcpNgHost(host)
+    const xoHost = this.getObject(id as XoHost['id'])
+    const xapiHost = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(xoHost)
 
     if (typeof name !== 'string' || !RAID_NAME_RE.test(name)) {
       throw invalidParameters('invalid RAID name')
@@ -417,9 +418,9 @@ export class HostController extends XapiXoController<XoHost> {
     if (new Set(devices).size !== devices.length || devices.some(device => !RAID_DEVICE_RE.test(device))) {
       throw invalidParameters('disk devices must be unique whole-disk paths')
     }
-    await assertAvailableRaidDisks(host, devices)
+    await assertAvailableRaidDisks(xoHost, xapiHost, devices)
 
-    return callRaidPlugin(host, 'create_raid', { name, level: String(level), devices: devices.join(',') })
+    return callRaidPlugin(xapiHost, 'create_raid', { name, level: String(level), devices: devices.join(',') })
   }
 
   /**
@@ -437,13 +438,14 @@ export class HostController extends XapiXoController<XoHost> {
   async addRaidMember(@Path() id: string, @Body() body: { raid: string; device: string }) {
     assertRaidRequestBody(body)
     const { raid, device } = body
-    const host = this.getXapiObject(id as XoHost['id'])
-    assertXcpNgHost(host)
+    const xoHost = this.getObject(id as XoHost['id'])
+    const xapiHost = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(xoHost)
     if (!RAID_ARRAY_RE.test(raid) || !RAID_DEVICE_RE.test(device)) {
       throw invalidParameters('invalid RAID or disk device')
     }
-    await assertAvailableRaidDisks(host, [device])
-    return callRaidPlugin(host, 'add_disk', { raid, device })
+    await assertAvailableRaidDisks(xoHost, xapiHost, [device])
+    return callRaidPlugin(xapiHost, 'add_disk', { raid, device })
   }
 
   /**
@@ -458,22 +460,20 @@ export class HostController extends XapiXoController<XoHost> {
   @Response(invalidParametersResp.status, invalidParametersResp.description)
   @Response(incorrectStateResp.status, incorrectStateResp.description)
   @Response(internalServerErrorResp.status, internalServerErrorResp.description)
-  async replaceRaidMember(
-    @Path() id: string,
-    @Body() body: { raid: string; oldDevice: string; newDevice: string }
-  ) {
+  async replaceRaidMember(@Path() id: string, @Body() body: { raid: string; oldDevice: string; newDevice: string }) {
     assertRaidRequestBody(body)
     const { raid, oldDevice, newDevice } = body
-    const host = this.getXapiObject(id as XoHost['id'])
-    assertXcpNgHost(host)
+    const xoHost = this.getObject(id as XoHost['id'])
+    const xapiHost = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(xoHost)
     if (!RAID_ARRAY_RE.test(raid) || !RAID_DEVICE_RE.test(oldDevice) || !RAID_DEVICE_RE.test(newDevice)) {
       throw invalidParameters('invalid RAID or disk device')
     }
     if (oldDevice === newDevice) {
       throw invalidParameters('replacement disks must differ')
     }
-    await assertAvailableRaidDisks(host, [newDevice])
-    return callRaidPlugin(host, 'replace_disk', { raid, old_device: oldDevice, new_device: newDevice })
+    await assertAvailableRaidDisks(xoHost, xapiHost, [newDevice])
+    return callRaidPlugin(xapiHost, 'replace_disk', { raid, old_device: oldDevice, new_device: newDevice })
   }
 
   /**
@@ -491,12 +491,13 @@ export class HostController extends XapiXoController<XoHost> {
   async stopRaid(@Path() id: string, @Body() body: { raid: string }) {
     assertRaidRequestBody(body)
     const { raid } = body
-    const host = this.getXapiObject(id as XoHost['id'])
-    assertXcpNgHost(host)
+    const xoHost = this.getObject(id as XoHost['id'])
+    const xapiHost = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(xoHost)
     if (!RAID_ARRAY_RE.test(raid)) {
       throw invalidParameters('invalid RAID device')
     }
-    return callRaidPlugin(host, 'stop_raid', { raid })
+    return callRaidPlugin(xapiHost, 'stop_raid', { raid })
   }
 
   /**
@@ -517,8 +518,9 @@ export class HostController extends XapiXoController<XoHost> {
   ): Promise<{ raid: string; removed: string }> {
     assertRaidRequestBody(body)
     const { raid, device } = body
-    const host = this.getXapiObject(id as XoHost['id'])
-    assertXcpNgHost(host)
+    const xoHost = this.getObject(id as XoHost['id'])
+    const xapiHost = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(xoHost)
     if (!RAID_ARRAY_RE.test(raid)) {
       throw invalidParameters('invalid RAID device')
     }
@@ -526,7 +528,7 @@ export class HostController extends XapiXoController<XoHost> {
       throw invalidParameters('device must be a whole disk device')
     }
 
-    return callRaidPlugin(host, 'remove_disk', { raid, device })
+    return callRaidPlugin(xapiHost, 'remove_disk', { raid, device })
   }
 
   /**
