@@ -8,6 +8,7 @@ import { HOST_POWER_STATE } from '@vates/types'
 export function createHost(overrides: Partial<FrontXoHost> = {}): FrontXoHost {
   return {
     id: 'host-456' as FrontXoHost['id'],
+    uuid: 'uuid-host-456',
     name_label: 'Test Host',
     name_description: 'A test host',
     power_state: HOST_POWER_STATE.RUNNING,
@@ -33,6 +34,7 @@ export function createHost(overrides: Partial<FrontXoHost> = {}): FrontXoHost {
     agentStartTime: 1660000000000,
     PGPUs: [],
     type: 'host',
+    productBrand: 'XCP-ng',
     ...overrides,
   }
 }
