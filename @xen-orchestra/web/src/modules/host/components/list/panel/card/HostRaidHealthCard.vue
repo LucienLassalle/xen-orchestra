@@ -14,7 +14,7 @@
           <span :class="array.healthy ? 'text-success' : 'text-danger'">
             {{ array.healthy ? t('raid-healthy') : t('raid-needs-attention') }}
           </span>
-          <span v-if="confirmingStop !== array.device">
+          <span v-if="confirmingStop !== array.device && confirmingDelete !== array.device">
             <UiButton
               size="small"
               variant="tertiary"
@@ -23,6 +23,37 @@
               @click="confirmingStop = array.device"
             >
               {{ t('raid-stop-array') }}
+            </UiButton>
+            <UiButton
+              size="small"
+              variant="tertiary"
+              accent="danger"
+              :disabled="isBusy"
+              @click="confirmingDelete = array.device"
+            >
+              {{ t('raid-delete-array') }}
+            </UiButton>
+          </span>
+          <span v-else-if="confirmingDelete === array.device" class="confirmation">
+            {{ t('raid-confirm-delete', { raid: array.device }) }}
+            <UiButton
+              size="small"
+              variant="secondary"
+              accent="danger"
+              :busy="isBusy"
+              :disabled="isBusy"
+              @click="deleteArray(array.device)"
+            >
+              {{ t('raid-confirm-delete-action') }}
+            </UiButton>
+            <UiButton
+              size="small"
+              variant="tertiary"
+              accent="brand"
+              :disabled="isBusy"
+              @click="confirmingDelete = undefined"
+            >
+              {{ t('cancel') }}
             </UiButton>
           </span>
           <span v-else class="confirmation">
@@ -53,11 +84,11 @@
             <span :class="member.healthy ? '' : 'text-danger'">
               {{ member.device ?? t('raid-member-missing') }} — {{ member.state }}
             </span>
-            <template v-if="member.device !== null && member.state === 'faulty' && disks.length > 0">
+            <template v-if="member.device !== null && member.state === 'faulty' && availableDisks.length > 0">
               <select v-model="replacementDisks[array.device + member.device]" :disabled="isBusy">
                 <option value="">{{ t('raid-select-replacement') }}</option>
-                <option v-for="disk in disks" :key="disk.device" :value="disk.device">
-                  {{ disk.device }} — {{ disk.size }} {{ disk.model }}
+                <option v-for="disk in availableDisks" :key="disk.device" :value="disk.device">
+                  {{ diskLabel(disk) }}
                 </option>
               </select>
               <UiButton
@@ -110,10 +141,10 @@
         <form class="array-action" @submit.prevent="addMember(array.device)">
           <label>
             {{ t('raid-add-disk') }}
-            <select v-model="additionDisks[array.device]" :disabled="isBusy || disks.length === 0">
+            <select v-model="additionDisks[array.device]" :disabled="isBusy || availableDisks.length === 0">
               <option value="">{{ t('raid-select-disk') }}</option>
-              <option v-for="disk in disks" :key="disk.device" :value="disk.device">
-                {{ disk.device }} — {{ disk.size }} {{ disk.model }}
+              <option v-for="disk in availableDisks" :key="disk.device" :value="disk.device">
+                {{ diskLabel(disk) }}
               </option>
             </select>
           </label>
@@ -155,9 +186,9 @@
         </label>
         <label>
           {{ t('raid-select-disks') }}
-          <select v-model="selectedCreateDisks" multiple size="4" :disabled="isBusy || disks.length === 0">
-            <option v-for="disk in disks" :key="disk.device" :value="disk.device">
-              {{ disk.device }} — {{ disk.size }} {{ disk.model }}
+          <select v-model="selectedCreateDisks" multiple size="4" :disabled="isBusy || availableDisks.length === 0">
+            <option v-for="disk in availableDisks" :key="disk.device" :value="disk.device">
+              {{ diskLabel(disk) }}
             </option>
           </select>
         </label>
@@ -173,6 +204,50 @@
         </UiButton>
       </form>
     </details>
+    <details v-if="unavailableDisks.length > 0" class="unavailable-disks">
+      <summary>{{ t('raid-unavailable-disks', { count: unavailableDisks.length }) }}</summary>
+      <ul>
+        <li v-for="disk in unavailableDisks" :key="disk.device">
+          <span :class="disk.wipeable ? 'text-warning' : 'text-muted'">
+            {{ diskLabel(disk) }} — {{ diskReason(disk) }}
+          </span>
+          <template v-if="disk.wipeable">
+            <UiButton
+              v-if="confirmingWipe !== disk.device"
+              size="small"
+              variant="tertiary"
+              accent="danger"
+              :disabled="isBusy"
+              @click="confirmingWipe = disk.device"
+            >
+              {{ t('raid-wipe-disk') }}
+            </UiButton>
+            <span v-else class="confirmation">
+              {{ t('raid-confirm-wipe', { device: disk.device }) }}
+              <UiButton
+                size="small"
+                variant="secondary"
+                accent="danger"
+                :busy="isBusy"
+                :disabled="isBusy"
+                @click="wipeDisk(disk.device)"
+              >
+                {{ t('raid-confirm-wipe-action') }}
+              </UiButton>
+              <UiButton
+                size="small"
+                variant="tertiary"
+                accent="brand"
+                :disabled="isBusy"
+                @click="confirmingWipe = undefined"
+              >
+                {{ t('cancel') }}
+              </UiButton>
+            </span>
+          </template>
+        </li>
+      </ul>
+    </details>
     <p v-if="disksError" class="text-danger">{{ t('raid-disks-unavailable') }}</p>
     <p v-if="actionError" class="text-danger">{{ actionError }}</p>
   </UiPanelCard>
@@ -185,6 +260,7 @@ import { fetchGet, fetchPost } from '@/shared/utils/fetch.util.ts'
 import UiButton from '@core/components/ui/button/UiButton.vue'
 import UiPanelCard from '@core/components/ui/panel-card/UiPanelCard.vue'
 import UiPanelCardTitle from '@core/components/ui/panel-card-title/UiPanelCardTitle.vue'
+import { formatSize } from '@core/utils/size.util.ts'
 import { useIntervalFn } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -196,6 +272,8 @@ const { host } = defineProps<{
 const { t } = useI18n()
 const health = ref<HostRaidHealth | null>()
 const disks = ref<RaidDisk[]>([])
+const availableDisks = computed(() => disks.value.filter(disk => disk.available))
+const unavailableDisks = computed(() => disks.value.filter(disk => !disk.available))
 const arrays = computed(() => health.value?.arrays ?? [])
 const error = ref<unknown>()
 const disksError = ref(false)
@@ -204,6 +282,8 @@ const isFetching = ref(false)
 const isBusy = ref(false)
 const confirmingMember = ref<string>()
 const confirmingStop = ref<string>()
+const confirmingDelete = ref<string>()
+const confirmingWipe = ref<string>()
 const additionDisks = ref<Record<string, string>>({})
 const replacementDisks = ref<Record<string, string>>({})
 const newRaidName = ref('')
@@ -254,6 +334,33 @@ watch(
 useIntervalFn(refresh, 30_000)
 useIntervalFn(refreshDisks, 30_000)
 
+function diskLabel(disk: RaidDisk) {
+  const size = Number(disk.size)
+  return [disk.device, '—', Number.isFinite(size) ? formatSize(size, 1) : disk.size, disk.model]
+    .filter(Boolean)
+    .join(' ')
+}
+
+function diskReason(disk: RaidDisk) {
+  switch (disk.reason) {
+    case 'in-use':
+      return t('raid-disk-reason-in-use', { holders: disk.holders.join(', ') })
+    case 'raid-member':
+      return t(
+        disk.raidMember?.assembled ? 'raid-disk-reason-raid-member-out-of-sync' : 'raid-disk-reason-raid-member',
+        {
+          name: disk.raidMember?.name ?? disk.raidMember?.uuid ?? '?',
+        }
+      )
+    case 'signatures':
+      return t('raid-disk-reason-signatures', { signatures: disk.signatures.join(', ') })
+    case null:
+      return ''
+    default:
+      return t(`raid-disk-reason-${disk.reason}`)
+  }
+}
+
 function canRemove(member: RaidMemberHealth) {
   return member.device !== null && ['faulty', 'spare'].includes(member.state)
 }
@@ -265,6 +372,8 @@ async function performAction(path: string, body: Record<string, unknown>) {
     await fetchPost(`hosts/${host.id}/actions/${path}`, body)
     confirmingMember.value = undefined
     confirmingStop.value = undefined
+    confirmingDelete.value = undefined
+    confirmingWipe.value = undefined
     await Promise.all([refresh(), refreshDisks()])
   } catch (error) {
     actionError.value = error instanceof Error ? error.message : String(error)
@@ -309,6 +418,14 @@ function removeMember(raid: string, member: RaidMemberHealth) {
 
 function stopArray(raid: string) {
   return performAction('raid-stop', { raid })
+}
+
+function deleteArray(raid: string) {
+  return performAction('raid-delete', { raid })
+}
+
+function wipeDisk(device: string) {
+  return performAction('raid-wipe-disk', { device })
 }
 </script>
 
@@ -356,11 +473,21 @@ function stopArray(raid: string) {
   gap: 0.3rem;
 }
 
-.create-array {
+.create-array,
+.unavailable-disks {
   margin-block-start: 1.2rem;
 }
 
-.create-array summary {
+.unavailable-disks ul {
+  padding-inline-start: 1.6rem;
+}
+
+.unavailable-disks li {
+  margin-block: 0.4rem;
+}
+
+.create-array summary,
+.unavailable-disks summary {
   cursor: pointer;
   font-weight: 600;
 }

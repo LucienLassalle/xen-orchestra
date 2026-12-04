@@ -107,39 +107,51 @@ async function callRaidPlugin(host: XenApiHostWrapped, method: string, args: Rec
   return typeof result === 'string' ? JSON.parse(result) : result
 }
 
-async function getAvailableRaidDisks(xoHost: XoHost, xapiHost: XenApiHostWrapped) {
+type RaidDiskUnavailabilityReason = 'read-only' | 'mounted' | 'in-use' | 'partitioned' | 'raid-member' | 'signatures'
+
+interface RaidDisk {
+  device: string
+  /** Size in bytes */
+  size: string
+  model: string
+  /** Whether the disk can be used to create or extend a RAID array */
+  available: boolean
+  reason: RaidDiskUnavailabilityReason | null
+  /** Block devices built on top of this disk (e.g. md127) */
+  holders: string[]
+  children: string[]
+  mountpoints: string[]
+  /** Signatures found by wipefs (e.g. linux_raid_member, gpt) */
+  signatures: string[]
+  /** Set when the disk carries mdadm metadata; `assembled` tells whether its array is currently running */
+  raidMember: { uuid: string; name: string | null; level: string | null; assembled: boolean } | null
+  /** Whether the disk can be wiped (stale RAID metadata or other signatures, not used, not partitioned) */
+  wipeable: boolean
+}
+
+async function listRaidDisks(xoHost: XoHost, xapiHost: XenApiHostWrapped): Promise<RaidDisk[]> {
   assertXcpNgHost(xoHost)
-  const result = await xapiHost.$xapi.callAsync('host.call_plugin', xapiHost.$ref, 'lsblk.py', 'list_block_devices', {})
-  const { blockdevices } = typeof result === 'string' ? JSON.parse(result) : result
-  if (!Array.isArray(blockdevices)) {
+  const disks = await callRaidPlugin(xapiHost, 'list_disks', {})
+  if (!Array.isArray(disks)) {
     throw incorrectState({
-      actual: 'invalid lsblk plugin response',
-      expected: 'blockdevices array',
+      actual: 'invalid raid.py list_disks response',
+      expected: 'disks array',
       object: xoHost.id,
-      property: 'blockdevices',
+      property: 'disks',
     })
   }
-
-  return blockdevices
-    .filter(
-      disk =>
-        disk.type === 'disk' &&
-        disk.mountpoint === '' &&
-        disk.ro !== '1' &&
-        (!Array.isArray(disk.children) || disk.children.length === 0)
-    )
-    .map(disk => ({
-      device: `/dev/${disk.name}`,
-      size: String(disk.size ?? ''),
-      model: String(disk.model ?? ''),
-    }))
+  return disks
 }
 
 async function assertAvailableRaidDisks(xoHost: XoHost, xapiHost: XenApiHostWrapped, devices: string[]) {
-  const availableDevices = new Set((await getAvailableRaidDisks(xoHost, xapiHost)).map(disk => disk.device))
+  const disks = new Map((await listRaidDisks(xoHost, xapiHost)).map(disk => [disk.device, disk]))
   for (const device of devices) {
-    if (!availableDevices.has(device)) {
-      throw invalidParameters(`disk is missing, in use, or not a whole writable disk: ${device}`)
+    const disk = disks.get(device)
+    if (disk === undefined) {
+      throw invalidParameters(`disk not found: ${device}`)
+    }
+    if (!disk.available) {
+      throw invalidParameters(`disk ${device} cannot be used for RAID: ${disk.reason}`)
     }
   }
 }
@@ -367,7 +379,8 @@ export class HostController extends XapiXoController<XoHost> {
   }
 
   /**
-   * List unused whole disks that can be used by software RAID operations.
+   * List the whole disks of the host and whether they can be used by software RAID operations.
+   * Unavailable disks come with a `reason` (read-only, mounted, in-use, partitioned, raid-member, signatures).
    * Required privilege: host/read.
    */
   @Extension('x-mcp-exposure', 'allow')
@@ -376,10 +389,10 @@ export class HostController extends XapiXoController<XoHost> {
   @Response(forbiddenOperationResp.status, forbiddenOperationResp.description)
   @Response(notFoundResp.status, notFoundResp.description)
   @Response(internalServerErrorResp.status, internalServerErrorResp.description)
-  async getRaidDisks(@Path() id: string): Promise<Array<{ device: string; size: string; model: string }>> {
+  async getRaidDisks(@Path() id: string): Promise<RaidDisk[]> {
     const xoHost = this.getObject(id as XoHost['id'])
     const xapiHost = this.getXapiObject(id as XoHost['id'])
-    return getAvailableRaidDisks(xoHost, xapiHost)
+    return listRaidDisks(xoHost, xapiHost)
   }
 
   /**
@@ -498,6 +511,62 @@ export class HostController extends XapiXoController<XoHost> {
       throw invalidParameters('invalid RAID device')
     }
     return callRaidPlugin(xapiHost, 'stop_raid', { raid })
+  }
+
+  /**
+   * Delete an mdadm software RAID array: stop it, erase the RAID metadata of its member disks
+   * (including out-of-sync ones) and remove it from the boot configuration. All data on it is lost.
+   * Required privilege: host/administrate.
+   */
+  @Extension('x-mcp-exposure', 'confirm')
+  @Post('{id}/actions/raid-delete')
+  @Middlewares([json(), acl({ resource: 'host', action: 'administrate', objectId: 'params.id' })])
+  @Response(forbiddenOperationResp.status, forbiddenOperationResp.description)
+  @Response(notFoundResp.status, notFoundResp.description)
+  @Response(invalidParametersResp.status, invalidParametersResp.description)
+  @Response(incorrectStateResp.status, incorrectStateResp.description)
+  @Response(internalServerErrorResp.status, internalServerErrorResp.description)
+  async deleteRaid(
+    @Path() id: string,
+    @Body() body: { raid: string }
+  ): Promise<{ raid: string; deleted: boolean; wiped: string[]; bootConfigUpdated: boolean }> {
+    assertRaidRequestBody(body)
+    const { raid } = body
+    const xoHost = this.getObject(id as XoHost['id'])
+    const xapiHost = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(xoHost)
+    if (typeof raid !== 'string' || !RAID_ARRAY_RE.test(raid)) {
+      throw invalidParameters('invalid RAID device')
+    }
+    return callRaidPlugin(xapiHost, 'delete_raid', { raid })
+  }
+
+  /**
+   * Erase the signatures of an unused, unpartitioned disk (e.g. stale metadata of an old RAID array),
+   * so it can be used for a new array. All data on it is lost.
+   * Required privilege: host/administrate.
+   */
+  @Extension('x-mcp-exposure', 'confirm')
+  @Post('{id}/actions/raid-wipe-disk')
+  @Middlewares([json(), acl({ resource: 'host', action: 'administrate', objectId: 'params.id' })])
+  @Response(forbiddenOperationResp.status, forbiddenOperationResp.description)
+  @Response(notFoundResp.status, notFoundResp.description)
+  @Response(invalidParametersResp.status, invalidParametersResp.description)
+  @Response(incorrectStateResp.status, incorrectStateResp.description)
+  @Response(internalServerErrorResp.status, internalServerErrorResp.description)
+  async wipeRaidDisk(
+    @Path() id: string,
+    @Body() body: { device: string }
+  ): Promise<{ device: string; wiped: boolean; bootConfigUpdated: boolean }> {
+    assertRaidRequestBody(body)
+    const { device } = body
+    const xoHost = this.getObject(id as XoHost['id'])
+    const xapiHost = this.getXapiObject(id as XoHost['id'])
+    assertXcpNgHost(xoHost)
+    if (typeof device !== 'string' || !RAID_DEVICE_RE.test(device)) {
+      throw invalidParameters('device must be a whole disk device')
+    }
+    return callRaidPlugin(xapiHost, 'wipe_disk', { device })
   }
 
   /**

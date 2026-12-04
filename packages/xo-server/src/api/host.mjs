@@ -650,9 +650,17 @@ async function callRaidPlugin(host, fnName, args) {
   }
 }
 
+const RAID_ARRAY_RE = /^\/dev\/md(?:\/[a-zA-Z0-9_.-]{1,64}|[0-9]+)$/
+
 function validateRaidDevice(device) {
   if (!/^\/dev\/(?:sd[a-z]+|nvme\d+n\d+|vd[a-z]+|xvd[a-z]+)$/.test(device)) {
     throw invalidParameters(`device must be a whole /dev disk device: ${device}`)
+  }
+}
+
+function validateRaidArray(raid) {
+  if (!RAID_ARRAY_RE.test(raid)) {
+    throw invalidParameters(`invalid RAID device: ${raid}`)
   }
 }
 
@@ -662,7 +670,7 @@ function validateRaidName(name) {
   }
 }
 
-async function assertUnusedRaidDevices(host, devices) {
+function assertXcpNgHost(host) {
   if (host.productBrand !== 'XCP-ng') {
     throw incorrectState({
       actual: host.productBrand,
@@ -671,21 +679,38 @@ async function assertUnusedRaidDevices(host, devices) {
       property: 'productBrand',
     })
   }
-  const xapi = this.getXapi(host)
-  const result = await xapi.call('host.call_plugin', host._xapiRef, 'lsblk.py', 'list_block_devices', {})
-  const { blockdevices } = typeof result === 'string' ? JSON.parse(result) : result
-  const byPath = new Map(
-    blockdevices.map(disk => [
-      `/dev/${disk.name}`,
-      disk.type === 'disk' && disk.mountpoint === '' && disk.ro !== '1' && (disk.children?.length ?? 0) === 0,
-    ])
-  )
+}
 
+// Whole disks of the host, as reported by raid.py, with `available` and, when
+// unavailable, a `reason` (read-only, mounted, in-use, partitioned, raid-member, signatures)
+async function listRaidDisks(host) {
+  assertXcpNgHost(host)
+  return callRaidPlugin.call(this, host, 'list_disks', {})
+}
+
+async function assertUnusedRaidDevices(host, devices) {
+  const disks = new Map((await listRaidDisks.call(this, host)).map(disk => [disk.device, disk]))
   for (const device of devices) {
-    if (byPath.get(device) !== true) {
-      throw invalidParameters(`disk is missing, in use, or not a whole writable disk: ${device}`)
+    const disk = disks.get(device)
+    if (disk === undefined) {
+      throw invalidParameters(`disk not found: ${device}`)
+    }
+    if (!disk.available) {
+      throw invalidParameters(`disk ${device} cannot be used for RAID: ${disk.reason}`)
     }
   }
+}
+
+export function getRaidDisks({ host }) {
+  return listRaidDisks.call(this, host)
+}
+
+getRaidDisks.description = 'list whole disks of the host and whether they can be used for software RAID'
+getRaidDisks.params = {
+  id: { type: 'string' },
+}
+getRaidDisks.resolve = {
+  host: ['id', 'host', 'view'],
 }
 
 export async function createRaid({ host, name, level, devices }) {
@@ -736,9 +761,7 @@ createRaid.resolve = {
 
 export async function addRaidDisk({ host, raid, device }) {
   validateRaidDevice(device)
-  if (!/^\/dev\/md\/[a-zA-Z0-9_.-]{1,64}$/.test(raid)) {
-    throw invalidParameters(`invalid RAID device: ${raid}`)
-  }
+  validateRaidArray(raid)
   await assertUnusedRaidDevices.call(this, host, [device])
   return callRaidPlugin.call(this, host, 'add_disk', { raid, device })
 }
@@ -757,9 +780,7 @@ addRaidDisk.resolve = {
 export async function replaceRaidDisk({ host, raid, oldDevice, newDevice }) {
   validateRaidDevice(newDevice)
   validateRaidDevice(oldDevice)
-  if (!/^\/dev\/md\/[a-zA-Z0-9_.-]{1,64}$/.test(raid)) {
-    throw invalidParameters(`invalid RAID device: ${raid}`)
-  }
+  validateRaidArray(raid)
   await assertUnusedRaidDevices.call(this, host, [newDevice])
   return callRaidPlugin.call(this, host, 'replace_disk', {
     raid,
@@ -781,9 +802,8 @@ replaceRaidDisk.resolve = {
 }
 
 export async function stopRaid({ host, raid }) {
-  if (!/^\/dev\/md\/[a-zA-Z0-9_.-]{1,64}$/.test(raid)) {
-    throw invalidParameters(`invalid RAID device: ${raid}`)
-  }
+  assertXcpNgHost(host)
+  validateRaidArray(raid)
   return callRaidPlugin.call(this, host, 'stop_raid', { raid })
 }
 
@@ -794,6 +814,39 @@ stopRaid.params = {
   raid: { type: 'string' },
 }
 stopRaid.resolve = {
+  host: ['id', 'host', 'administrate'],
+}
+
+export async function deleteRaid({ host, raid }) {
+  assertXcpNgHost(host)
+  validateRaidArray(raid)
+  return callRaidPlugin.call(this, host, 'delete_raid', { raid })
+}
+
+deleteRaid.description =
+  'stop an mdadm RAID array, erase the RAID metadata of its member disks and remove it from the boot configuration'
+deleteRaid.permission = 'admin'
+deleteRaid.params = {
+  id: { type: 'string' },
+  raid: { type: 'string' },
+}
+deleteRaid.resolve = {
+  host: ['id', 'host', 'administrate'],
+}
+
+export async function wipeRaidDisk({ host, device }) {
+  assertXcpNgHost(host)
+  validateRaidDevice(device)
+  return callRaidPlugin.call(this, host, 'wipe_disk', { device })
+}
+
+wipeRaidDisk.description = 'erase the signatures (e.g. stale RAID metadata) of an unused, unpartitioned disk'
+wipeRaidDisk.permission = 'admin'
+wipeRaidDisk.params = {
+  id: { type: 'string' },
+  device: { type: 'string' },
+}
+wipeRaidDisk.resolve = {
   host: ['id', 'host', 'administrate'],
 }
 

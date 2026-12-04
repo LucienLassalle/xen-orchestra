@@ -27,6 +27,7 @@ import * as xoaPlans from 'xoa-plans'
 import {
   addRaidDisk,
   createRaid,
+  deleteRaid,
   detachHost,
   disableHost,
   editHost,
@@ -43,7 +44,7 @@ import {
   getPlugin,
   getSmartctlHealth,
   getSmartctlInformation,
-  getBlockdevices,
+  getRaidDisks,
   replaceRaidDisk,
   restartHost,
   setControlDomainMemory,
@@ -54,6 +55,7 @@ import {
   subscribeMdadmHealth,
   subscribeSchedulerGranularity,
   toggleMaintenanceMode,
+  wipeRaidDisk,
 } from 'xo'
 
 import SortedTable from 'sorted-table'
@@ -253,6 +255,36 @@ MultipathableSrs.propTypes = {
   hostId: PropTypes.string.isRequired,
 }
 
+const getAvailableRaidDisks = disks => (disks ?? []).filter(disk => disk.available)
+
+const renderRaidDiskLabel = disk => (
+  <span>
+    {disk.device} — {formatSize(Number(disk.size))}
+    {disk.model ? ` ${disk.model}` : ''}
+  </span>
+)
+
+const renderRaidDiskReason = disk => {
+  switch (disk.reason) {
+    case 'read-only':
+      return _('raidDiskReasonReadOnly')
+    case 'mounted':
+      return _('raidDiskReasonMounted')
+    case 'in-use':
+      return _('raidDiskReasonInUse', { holders: disk.holders.join(', ') })
+    case 'partitioned':
+      return _('raidDiskReasonPartitioned')
+    case 'raid-member':
+      return _(disk.raidMember.assembled ? 'raidDiskReasonRaidMemberOutOfSync' : 'raidDiskReasonRaidMember', {
+        name: disk.raidMember.name ?? disk.raidMember.uuid,
+      })
+    case 'signatures':
+      return _('raidDiskReasonSignatures', { signatures: disk.signatures.join(', ') })
+    default:
+      return disk.reason
+  }
+}
+
 class CreateRaidForm extends Component {
   _setName = event => {
     this.props.onChange({
@@ -283,14 +315,9 @@ class CreateRaidForm extends Component {
   }
 
   render() {
-    const { blockdevices, value } = this.props
-    const usableDisks = (blockdevices ?? []).filter(
-      disk =>
-        disk.type === 'disk' &&
-        disk.mountpoint === '' &&
-        disk.ro !== '1' &&
-        (!Array.isArray(disk.children) || disk.children.length === 0)
-    )
+    const { disks, value } = this.props
+    const usableDisks = getAvailableRaidDisks(disks)
+    const unavailableDisks = (disks ?? []).filter(disk => !disk.available)
 
     return (
       <Container>
@@ -325,19 +352,31 @@ class CreateRaidForm extends Component {
               <p className='text-muted mt-1'>{_('raidNoAvailableDisk')}</p>
             ) : (
               map(usableDisks, disk => (
-                <label className='d-block mt-1' key={disk.name}>
+                <label className='d-block mt-1' key={disk.device}>
                   <input
-                    checked={value.devices.includes(`/dev/${disk.name}`)}
+                    checked={value.devices.includes(disk.device)}
                     onChange={this._toggleDevice}
                     type='checkbox'
-                    value={`/dev/${disk.name}`}
+                    value={disk.device}
                   />{' '}
-                  /dev/{disk.name} — {formatSize(Number(disk.size))}
+                  {renderRaidDiskLabel(disk)}
                 </label>
               ))
             )}
           </Col>
         </Row>
+        {unavailableDisks.length > 0 && (
+          <Row className='mt-2'>
+            <Col>
+              <strong>{_('raidUnavailableDisks')}</strong>
+              {map(unavailableDisks, disk => (
+                <p className='text-muted mb-0' key={disk.device}>
+                  {renderRaidDiskLabel(disk)} — {renderRaidDiskReason(disk)}
+                </p>
+              ))}
+            </Col>
+          </Row>
+        )}
       </Container>
     )
   }
@@ -351,14 +390,8 @@ class ReplaceRaidDiskForm extends Component {
     })
 
   render() {
-    const { value, blockdevices } = this.props
-    const usableDisks = (blockdevices ?? []).filter(
-      disk =>
-        disk.type === 'disk' &&
-        disk.mountpoint === '' &&
-        disk.ro !== '1' &&
-        (!Array.isArray(disk.children) || disk.children.length === 0)
-    )
+    const { value, disks } = this.props
+    const usableDisks = getAvailableRaidDisks(disks)
 
     return (
       <Container>
@@ -383,8 +416,8 @@ class ReplaceRaidDiskForm extends Component {
                 >
                   <option value=''>{_('noSelectedValue')}</option>
                   {map(usableDisks, disk => (
-                    <option key={disk.name} value={`/dev/${disk.name}`}>
-                      /dev/{disk.name} — {formatSize(Number(disk.size))}
+                    <option key={disk.device} value={disk.device}>
+                      {renderRaidDiskLabel(disk)}
                     </option>
                   ))}
                 </select>
@@ -430,11 +463,6 @@ class ReplaceRaidDiskForm extends Component {
 export default class extends Component {
   async componentDidMount() {
     const { host } = this.props
-    if (host.productBrand === 'XCP-ng') {
-      const blockdevices = await getBlockdevices(host).catch(() => null)
-      this.setState({ blockdevices: blockdevices?.blockdevices ?? [] })
-    }
-
     const plugin = await getPlugin('netdata')
     const isNetDataPluginCorrectlySet = plugin !== undefined && plugin.loaded
     this.setState({ isNetDataPluginCorrectlySet })
@@ -540,8 +568,19 @@ export default class extends Component {
 
   _setRemoteSyslogHost = value => setRemoteSyslogHost(this.props.host, value === '' ? null : value)
 
+  // Always fetched right before opening a form, so that the list reflects the current state of the host
+  _getRaidDisks = async () => {
+    try {
+      return await getRaidDisks(this.props.host)
+    } catch (_error) {
+      error(_('raidDevices'), _error.message)
+      throw _error
+    }
+  }
+
   _createRaid = async () => {
     const { host } = this.props
+    const disks = await this._getRaidDisks()
     const params = await form({
       defaultValue: {
         name: '',
@@ -553,7 +592,7 @@ export default class extends Component {
           <Icon icon='disk' /> {_('createRaid')}
         </span>
       ),
-      render: props => <CreateRaidForm blockdevices={this.state.blockdevices} {...props} />,
+      render: props => <CreateRaidForm disks={disks} {...props} />,
       size: 'medium',
     })
 
@@ -572,6 +611,7 @@ export default class extends Component {
 
   _addRaidDisk = async () => {
     const { host } = this.props
+    const disks = await this._getRaidDisks()
     const params = await form({
       defaultValue: {
         raid: '',
@@ -606,20 +646,11 @@ export default class extends Component {
                 value={props.value.device}
               >
                 <option value=''>{_('noSelectedValue')}</option>
-                {map(
-                  (this.state.blockdevices ?? []).filter(
-                    disk =>
-                      disk.type === 'disk' &&
-                      disk.mountpoint === '' &&
-                      disk.ro !== '1' &&
-                      (!Array.isArray(disk.children) || disk.children.length === 0)
-                  ),
-                  disk => (
-                    <option key={disk.name} value={`/dev/${disk.name}`}>
-                      /dev/{disk.name} — {formatSize(Number(disk.size))}
-                    </option>
-                  )
-                )}
+                {map(getAvailableRaidDisks(disks), disk => (
+                  <option key={disk.device} value={disk.device}>
+                    {renderRaidDiskLabel(disk)}
+                  </option>
+                ))}
               </select>
             </Col>
           </Row>
@@ -643,6 +674,7 @@ export default class extends Component {
 
   _replaceRaidDisk = async () => {
     const { host } = this.props
+    const disks = await this._getRaidDisks()
     const params = await form({
       defaultValue: {
         raid: '',
@@ -654,7 +686,7 @@ export default class extends Component {
           <Icon icon='disk' /> {_('replaceRaidDisk')}
         </span>
       ),
-      render: props => <ReplaceRaidDiskForm blockdevices={this.state.blockdevices} {...props} />,
+      render: props => <ReplaceRaidDiskForm disks={disks} {...props} />,
       size: 'medium',
     })
 
@@ -707,6 +739,99 @@ export default class extends Component {
       success(_('stopRaid'), _('raidStopped'))
     } catch (_error) {
       error(_('stopRaid'), _error.message)
+      throw _error
+    }
+  }
+
+  _deleteRaid = async () => {
+    const { raid } = await form({
+      defaultValue: { raid: '' },
+      header: (
+        <span>
+          <Icon icon='disk' /> {_('deleteRaid')}
+        </span>
+      ),
+      render: props => (
+        <Container>
+          <Row>
+            <Col>
+              <label>{_('raidDevice')}</label>
+              <input
+                className='form-control'
+                onChange={event => props.onChange({ raid: event.target.value })}
+                placeholder='/dev/md/data'
+                required
+                value={props.value.raid}
+              />
+            </Col>
+          </Row>
+        </Container>
+      ),
+    })
+
+    await confirm({
+      icon: 'alarm',
+      title: _('deleteRaid'),
+      body: <p>{_('deleteRaidConfirm', { raid })}</p>,
+    })
+
+    try {
+      await deleteRaid(this.props.host, raid)
+      success(_('deleteRaid'), _('raidDeleted'))
+    } catch (_error) {
+      error(_('deleteRaid'), _error.message)
+      throw _error
+    }
+  }
+
+  _wipeRaidDisk = async () => {
+    const wipeableDisks = (await this._getRaidDisks()).filter(disk => disk.wipeable)
+    if (wipeableDisks.length === 0) {
+      success(_('wipeRaidDisk'), _('raidNoWipeableDisk'))
+      return
+    }
+
+    const { device } = await form({
+      defaultValue: { device: '' },
+      header: (
+        <span>
+          <Icon icon='disk' /> {_('wipeRaidDisk')}
+        </span>
+      ),
+      render: props => (
+        <Container>
+          {map(wipeableDisks, disk => (
+            <label className='d-block mt-1' key={disk.device}>
+              <input
+                checked={props.value.device === disk.device}
+                name='wipeRaidDisk'
+                onChange={() => props.onChange({ device: disk.device })}
+                type='radio'
+                value={disk.device}
+              />{' '}
+              {renderRaidDiskLabel(disk)} — {renderRaidDiskReason(disk)}
+            </label>
+          ))}
+        </Container>
+      ),
+      size: 'medium',
+    })
+
+    if (device === '') {
+      throw new Error(_('raidInvalidParameters'))
+    }
+
+    await confirm({
+      icon: 'alarm',
+      title: _('wipeRaidDisk'),
+      body: <p>{_('wipeRaidDiskConfirm', { device })}</p>,
+    })
+
+    try {
+      await wipeRaidDisk(this.props.host, device)
+      success(_('wipeRaidDisk'), _('raidDiskWiped'))
+    } catch (_error) {
+      error(_('wipeRaidDisk'), _error.message)
       throw _error
     }
   }
@@ -801,6 +926,20 @@ export default class extends Component {
               handler={this._stopRaid}
               icon='disk'
               labelId='stopRaid'
+            />
+            <TabButton
+              btnStyle='danger'
+              disabled={!_isXcpNgHost}
+              handler={this._deleteRaid}
+              icon='disk'
+              labelId='deleteRaid'
+            />
+            <TabButton
+              btnStyle='danger'
+              disabled={!_isXcpNgHost}
+              handler={this._wipeRaidDisk}
+              icon='disk'
+              labelId='wipeRaidDisk'
             />
             <TabButton
               btnStyle='warning'

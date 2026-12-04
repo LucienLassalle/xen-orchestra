@@ -1219,6 +1219,23 @@ const messages = {
   stopRaid: 'Stop RAID',
   stopRaidConfirm: 'Stop the RAID array {raid}? This must only be done after all data users are stopped.',
   raidStopped: 'The RAID array was stopped.',
+  deleteRaid: 'Delete RAID',
+  deleteRaidConfirm:
+    'Delete the RAID array {raid}? It will be stopped, the RAID metadata of its disks will be erased and it will no longer be assembled at boot. All data stored on it will be lost.',
+  raidDeleted: 'The RAID array was deleted.',
+  wipeRaidDisk: 'Wipe disk',
+  wipeRaidDiskConfirm:
+    'Wipe {device}? All signatures on this disk (RAID metadata, partition table, file system) will be erased. All data stored on it will be lost.',
+  raidDiskWiped: 'The disk was wiped and can now be used.',
+  raidNoWipeableDisk: 'No disk needs to be wiped.',
+  raidUnavailableDisks: 'Unavailable disks',
+  raidDiskReasonReadOnly: 'read-only',
+  raidDiskReasonMounted: 'mounted',
+  raidDiskReasonInUse: 'in use by {holders}',
+  raidDiskReasonPartitioned: 'has partitions',
+  raidDiskReasonRaidMember: 'old member of RAID {name}, which is not assembled',
+  raidDiskReasonRaidMemberOutOfSync: 'out-of-sync member of running RAID {name}',
+  raidDiskReasonSignatures: 'contains data ({signatures})',
   uniqueHostIscsiIqnInfo: 'The iSCSI IQN must be unique. ',
   vendorId: 'Vendor ID',
   // ----- Host net tabs -----

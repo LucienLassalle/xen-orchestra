@@ -2672,6 +2672,12 @@ export const replaceRaidDisk = (host, raid, oldDevice, newDevice) =>
 
 export const stopRaid = (host, raid) => _call('host.stopRaid', { id: resolveId(host), raid })
 
+export const deleteRaid = (host, raid) => _call('host.deleteRaid', { id: resolveId(host), raid })
+
+export const getRaidDisks = host => _call('host.getRaidDisks', { id: resolveId(host) })
+
+export const wipeRaidDisk = (host, device) => _call('host.wipeRaidDisk', { id: resolveId(host), device })
+
 import ExportVmModalBody from './export-vm-modal' // eslint-disable-line import/first
 export const exportVm = async vm => {
   const { compression, format } = await confirm({
